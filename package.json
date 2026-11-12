@@ -21,7 +21,7 @@
     "lint:fix": "eslint --fix ./"
   },
   "dependencies": {
-    "@discordjs/opus": "^0.10.0",
+    "@discordjs/opus": "^0.11.0",
     "@discordjs/voice": ">=0.16.0",
     "archiver": "^8.0.0",
     "fluent-ffmpeg": "^2.1.3"
@@ -37,6 +37,6 @@
     "typescript": "6.0.3"
   },
   "allowScripts": {
-    "@discordjs/opus@0.10.0": true
+    "@discordjs/opus@0.11.0": true
   }
 }
