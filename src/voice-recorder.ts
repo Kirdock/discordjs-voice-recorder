@@ -1,6 +1,5 @@
 import type { VoiceConnection } from '@discordjs/voice';
 import { AudioReceiveStream, EndBehaviorType } from '@discordjs/voice';
-import ffmpeg, { FfmpegCommand, FilterSpecification } from 'fluent-ffmpeg';
 import { resolve } from 'path';
 import { ReplayReadable } from './replay-readable.js';
 import { AudioExportType, DiscordClientInterface, RecordOptions, SocketServerConfig, UserStreams, UserVolumesDict } from '../models/types.js';
@@ -10,6 +9,7 @@ import { Server } from 'net';
 import { randomUUID } from 'crypto';
 import {ZipArchive } from 'archiver';
 import { platform, tmpdir } from 'os';
+import { runFfmpeg } from './ffmpeg.js';
 
 
 export class VoiceRecorder {
@@ -198,24 +198,17 @@ export class VoiceRecorder {
         return passThrough;
     }
 
-    private generateMergedRecording(userStreams: UserStreams, startRecordTime: number, endTime: number, writeStream: Writable, userVolumes?: UserVolumesDict): Promise<boolean> {
-        return new Promise((resolve, reject) => {
-            const {command, openServers} = this.getFfmpegSpecs(userStreams, startRecordTime, endTime, userVolumes);
-            if (!openServers.length) {
-                return resolve(false);
-            }
-            command
-                .on('end', () => {
-                    openServers.forEach(server => server.close());
-                    resolve(true);
-                })
-                .on('error', (error) => {
-                    openServers.forEach(server => server.close());
-                    reject(error);
-                })
-                .outputFormat('mp3')
-                .writeToStream(writeStream, {end: true});
-        });
+    private async generateMergedRecording(userStreams: UserStreams, startRecordTime: number, endTime: number, writeStream: Writable, userVolumes?: UserVolumesDict): Promise<boolean> {
+        const {args, openServers} = this.getFfmpegSpecs(userStreams, startRecordTime, endTime, userVolumes);
+        if (!openServers.length) {
+            return false;
+        }
+        try {
+            await runFfmpeg(args, writeStream);
+            return true
+        } finally {
+            openServers.forEach((server) => server.close());
+        }
     }
 
     private async generateSplitRecording(userStreams: UserStreams, startRecordTime: number, endTime: number, writeStream: Writable, userVolumes?: UserVolumesDict): Promise<boolean> {
@@ -225,7 +218,6 @@ export class VoiceRecorder {
             return false;
         }
         for (const userId of userIds) {
-            //eslint-disable-next-line @typescript-eslint/no-non-null-assertion
             const passThroughStream = this.getUserRecordingStream(userStreams[userId]!.out.rewind(startRecordTime, endTime), userId, userVolumes);
             const username = await this.getUsername(userId);
             archive.append(passThroughStream, {
@@ -255,21 +247,12 @@ export class VoiceRecorder {
     }
 
     private getUserRecordingStream(stream: Readable, userId: string, userVolumes?: UserVolumesDict): PassThrough {
-        const passThroughStream = new PassThrough({allowHalfOpen: false});
-
-        ffmpeg(stream)
-            .inputOptions(this.getRecordInputOptions())
-            .audioFilters([
-                {
-                    filter: 'volume',
-                    options: ((this.getUserVolume(userId, userVolumes)) / 100).toString(),
-                }
-            ]
-            )
-            .outputFormat('mp3')
-            .output(passThroughStream, {end: true})
-            .run();
-        return passThroughStream;
+        const out = new PassThrough();
+        runFfmpeg([
+            ...this.getRecordInputOptions(), '-i', 'pipe:0',
+            '-af', `volume=${this.getUserVolume(userId, userVolumes) / 100}`,
+        ], out, stream).catch((error) => out.destroy(error));
+        return out;
     }
 
     private getUserVolume(userId: string, userVolumes?: UserVolumesDict): number {
@@ -281,7 +264,6 @@ export class VoiceRecorder {
         const userStreams: UserStreams = this.writeStreams[guildId]?.userStreams ?? {};
 
         for (const userId in userStreams) {
-            //eslint-disable-next-line @typescript-eslint/no-non-null-assertion
             const startTime = userStreams[userId]!.out.startTimeMs;
 
             if (!minStartTime || (startTime < minStartTime)) {
@@ -291,50 +273,39 @@ export class VoiceRecorder {
         return minStartTime;
     }
 
-    private getFfmpegSpecs(streams: UserStreams, startRecordTime: number, endTimeMs: number, userVolumesDict?: UserVolumesDict): { command: FfmpegCommand, openServers: Server[] } {
-        let ffmpegOptions = ffmpeg();
-        const amixStrings: string[] = [];
-        const volumeFilter: FilterSpecification[] = [];
+    private getFfmpegSpecs(streams: UserStreams, startRecordTime: number, endTimeMs: number, userVolumesDict?: UserVolumesDict): { args: string[], openServers: Server[] } {
         const openServers: Server[] = [];
+        const args: string[] = [];
+        const filters: string[] = [];
+        let labels = '';
 
         for (const userId in streams) {
-            //eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+             
             const stream = streams[userId]!.out;
             try {
-                const output = `[s${volumeFilter.length}]`;
                 const {server, url} = this.serveStream(stream, startRecordTime, endTimeMs);
+                const i = openServers.length
 
-                ffmpegOptions = ffmpegOptions
-                    .addInput(url)
-                    .inputOptions(this.getRecordInputOptions());
-
-                volumeFilter.push({
-                    filter: 'volume',
-                    options: [(this.getUserVolume(userId, userVolumesDict) / 100).toString()],
-                    inputs: `${volumeFilter.length}:0`,
-                    outputs: output,
-                });
+                args.push(...this.getRecordInputOptions(), '-i', url);
+                filters.push(`[${i}:a]volume=${this.getUserVolume(userId, userVolumesDict) / 100}[s${i}]`);
+                labels += `[s${i}]`;
                 openServers.push(server);
-                amixStrings.push(output);
             } catch (e) {
                 console.error(e as Error, 'Error while saving user recording');
             }
         }
 
+        filters.push(`${labels}amix=inputs=${openServers.length}`);
+        args.push('-filter_complex', filters.join(';'));
+
         return {
-            command: ffmpegOptions.complexFilter([
-                ...volumeFilter,
-                {
-                    filter: `amix=inputs=${volumeFilter.length}`,
-                    inputs: amixStrings.join(''),
-                }
-            ]),
+            args,
             openServers,
         }
     }
 
     private getRecordInputOptions(): string[] {
-        return [`-f ${VoiceRecorder.PCM_FORMAT}`, `-ar ${this.options.sampleRate}`, `-ac ${this.options.channelCount}`];
+        return ['-f', VoiceRecorder.PCM_FORMAT, '-ar', `${this.options.sampleRate}`, '-ac', `${this.options.channelCount}`];
     }
 
     private serveStream(stream: ReplayReadable, startRecordTime: number, endTimeMs: number): SocketServerConfig {
