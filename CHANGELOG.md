@@ -1,3 +1,6 @@
+# 1.2.1
+- Removed deprecated libs
+
 # 1.2
 - Breaking change: ESM only
 
