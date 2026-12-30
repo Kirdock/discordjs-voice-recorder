@@ -171,7 +171,12 @@ export class ReplayReadable extends Writable {
     }
 
     private decodeChunk(chunk: Buffer): Buffer {
-        return this._encoder.decode(chunk);
+        try {
+            return this._encoder.decode(chunk);
+        } catch (error) {
+            console.warn('Corrupt Opus packet, inserting silence', error);
+            return Buffer.alloc(this.encodingOptions.chunkSize); // 20 ms of silence
+        }
     }
 
     private fadeOutCheck(lifeTime: number): void {
