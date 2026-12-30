@@ -1,3 +1,7 @@
+# 1.2.2
+- Handle `discordjs/opus` `TypeError: The compressed data passed is corrupted` error.
+<br/>When this error is observed, we add a silent 20ms chunk, as there is no way to restore the data.
+
 # 1.2.1
 - Removed deprecated libs
 
